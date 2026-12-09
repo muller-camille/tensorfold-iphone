@@ -304,6 +304,14 @@ final class VoiceChat: NSObject, ObservableObject {
         }
     }
 
+    /// Ends listening, speaking and the hands-free conversation, without sending anything (the API server takes over
+    /// the engine).
+    func standDown() {
+        handsFree = false
+        finishListening(send: false, why: "api server")
+        if mode == .speaking || !pending.isEmpty { stopSpeaking() }
+    }
+
     /// Barge-in / mute: cuts speech immediately and skips the rest of the current answer.
     func stopSpeaking() {
         bargedIn = true

@@ -15,6 +15,8 @@
   <a href="#measured-numbers">Measured Numbers</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#getting-a-model-without-a-cable">Model Download</a> ·
+  <a href="#api-server-openai-and-llamacpp-compatible">API Server</a> ·
+  <a href="#iphone-17-pro-and-other-12-gb-iphones">iPhone 17 Pro</a> ·
   <a href="#licences">Licences</a>
 </p>
 
@@ -48,7 +50,7 @@ A spoken, hands-free conversation with the phone in airplane mode, recorded on a
 
 ![TensorFold for iPhone: On-Device Voice and Chat Pipeline](docs/img/app-overview.png)
 
-No server and no cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone.
+No cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone. An optional [API server](#api-server-openai-and-llamacpp-compatible), off until you turn it on, lets your own computers on the same network use the model too.
 
 - **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. A spoken question starts a hands-free conversation: after each answer has been read out the microphone opens again by itself, until nothing is said for 10 seconds. Tap the mic button or Stop to interrupt.
 - **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (`1536 MB`), keeping peak memory around `4.3 GiB`.
@@ -83,6 +85,25 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 
 ---
 
+## iPhone 17 Pro and Other 12 GB iPhones
+
+The iPhone 17 Pro, 17 Pro Max and iPhone Air have 12 GB of RAM instead of 8 GB. For this model the extra RAM matters more than the faster chip. Every token reads its experts from flash, and a larger expert cache means fewer of those reads. The app reads the phone's RAM at launch (`Sources/Engine/DeviceProfile.swift`) and picks its settings from it:
+
+| Setting | 8 GB phones (measured) | 12 GB phones (not measured yet) |
+| --- | --- | --- |
+| Expert cache, default | `1536 MB` | `3072 MB` (about 6 GB peak with the engine) |
+| Expert cache, menu | 256 MB to 3 GB | 512 MB to 6 GB |
+| Context per conversation | 4,096 tokens | 8,192 tokens |
+
+- **Not measured on a 12 GB phone yet.** The 12 GB column comes from the memory arithmetic, not from a run. The app still caps the cache at what iOS says the app may use, minus what the engine needs at that context.
+- **The 8 GB column is unchanged** and keeps its stored setting. A 12 GB phone stores its cache size under a key of its own, so a size picked on an 8 GB phone does not follow a backup onto a new phone.
+- **Compare both profiles on one phone** by launching with `TF_MEMORY_CLASS=8` (or `12`), for example `xcrun devicectl device process launch --environment-variables '{"TF_MEMORY_CLASS":"8"}' ...`. The status line and `Library/Caches/tf-events.log` name the phone and its class.
+- **Kernel switches were tuned on the A18 Pro.** `TF_QWEN4_TG32`, `TF_QWEN4_MOE_SERIAL` and the GPU warm-keep switches (see the [engine's switch list](https://github.com/ThinkOffApp/TensorFold/blob/phone-preview/docs/ios-phone.md#the-measured-configuration)) may have different best values on the A19 Pro. A value in the launch environment wins over the app's, so they can be swept without a rebuild.
+- **16-bit shared weights.** `TF_QWEN4_RESIDENT_Q8=1` exists to fit 8 GB. On 12 GB, launching with `TF_QWEN4_RESIDENT_Q8=0` keeps those matrices at BF16. That should be closer to the original model but slower to decode (twice the bytes per token for the dense part), and it uses more RAM; the greedy check's reference is for the 8-bit profile and will differ.
+- **Engine work, not in this app:** the A19 Pro has matrix units in each GPU core (reachable through Metal 4 tensor operations). That would mostly speed up prompt reading, which is compute-bound, rather than decoding, which waits on flash.
+
+---
+
 ## Repository Structure
 
 | Path | Role |
@@ -92,6 +113,8 @@ Measured on an **iPhone 16 Pro Max** on **8 Dec 2026** (see [docs/ios-phone.md](
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
+| `Sources/Server/` | Optional OpenAI-compatible API server: protocol logic in `Core` (tested on macOS and Linux), `NWListener` server in `APIServer.swift`, its sheet in `Sources/UI/ServerView.swift` |
+| `Sources/Engine/DeviceProfile.swift` | RAM class of the phone (8 GB or 12 GB), which sets the default expert cache, the cache menu and the context length |
 | `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`498b8e12b`) this app is built against |
 
 ---
@@ -138,6 +161,8 @@ The downloader core and manifest verification tests run locally on macOS against
 swift test
 ```
 
+On Linux, `swift test` runs the voice and API server tests (the model download needs CryptoKit, so it is left out there).
+
 ### Step 4: Install and Load the Model
 
 > [!NOTE]
@@ -160,6 +185,44 @@ A model that is not already in **Documents** can be downloaded inside the app (m
 - `Resources/Models/qwen4.manifest.json`: pinned Hugging Face repo, full commit revision, licence, attribution, and per-file size and SHA-256 (generated by `scripts/make_manifest.py`). A manifest without a full commit hash is refused.
 - `Sources/Models/Core`: resumable HTTP Range downloader writing into `<folder>.partial` until every file passes verification.
 - `Sources/Models/ModelDownloadCenter.swift`: background `URLSession` manager and app delegate hook.
+
+---
+
+## API Server (OpenAI and llama.cpp compatible)
+
+*(Unit tested, and checked over a real socket with curl and the official OpenAI Python SDK against a stand-in engine on Linux; not yet run on an iPhone.)*
+
+Turn on **API server** in the menu and other devices on the same Wi-Fi (or on the phone's Personal Hotspot) can use the model through the OpenAI chat API, which llama.cpp's `llama-server` and TensorFold's desktop `tensorfold serve` also speak. The sheet shows the base URL (`http://PHONE-IP:8080/v1`), the API key and a ready-to-copy `curl` line.
+
+```sh
+curl http://192.168.1.23:8080/v1/chat/completions \
+  -H 'Authorization: Bearer tf-...' -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"stream":true}'
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://192.168.1.23:8080/v1", api_key="tf-...")
+reply = client.chat.completions.create(model="qwen4", messages=[{"role": "user", "content": "Hello!"}])
+```
+
+| Route | |
+| --- | --- |
+| `POST /v1/chat/completions` | Streaming (server-sent events) or whole answers. `max_tokens` / `max_completion_tokens` / `n_predict` (default 1024), `temperature` (default 0.7, 0 is greedy), `stop`, `stream_options.include_usage`, llama.cpp's `cache_prompt`. Answers carry `usage` and llama.cpp's `timings` (`prompt_n`, `cache_n`, `predicted_per_second`, ...) |
+| `GET /v1/models` | The loaded model and its context length |
+| `GET /health`, `GET /` | Open without a key; `/health` answers 503 while the model loads |
+
+How it maps onto the phone engine:
+
+- **One conversation, reused.** The engine keeps one conversation and reads only the tokens it has not seen. When a request is the previous conversation plus one new user message (what chat clients send), only that new message is read, so follow-ups start about as fast as in the app. Any other request, such as a different conversation, an edited history or a regenerated answer, starts over: the engine forgets, and the request is read as one message.
+- **System message.** The engine's own system message is fixed when the model loads. A request's system message goes at the start of its first user message, and earlier turns of a conversation that starts over go in as a transcript.
+- **One at a time.** Requests wait their turn. The app's own chat and voice pause while the server is on, and the model cannot be switched or reloaded.
+- **App in front only.** iOS does not let a background app use the GPU, so the server pauses when you leave the app and resumes when you return. The screen stays on while it serves.
+- **Key on by default.** Send `Authorization: Bearer KEY` (or `x-api-key`). The key can be turned off or replaced in the sheet. iOS asks once for local network access.
+- **Not supported:** raw completions (`/v1/completions` answers 501: the engine only runs chat turns), images, tool calls, `n` > 1. `top_p`, `top_k`, `seed` and penalties are ignored (the engine samples with top-k 20, top-p 0.95), and so is `model`.
+- **Headless runs:** `TF_SERVER=1` turns the server on at launch, `TF_SERVER_KEY` sets the key for that run, `TF_SERVER_OPEN=1` needs none and `TF_SERVER_PORT` changes the port.
+
+Code: `Sources/Server/Core` (HTTP parsing, the OpenAI and llama.cpp JSON, the conversation mirror, stop sequences; no Apple frameworks, tested by `swift test` on macOS and Linux) and `Sources/Server/APIServer.swift` (the `NWListener`, connections, the engine queue).
 
 ---
 

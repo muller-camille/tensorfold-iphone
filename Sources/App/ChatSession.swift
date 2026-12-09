@@ -54,7 +54,8 @@ final class ChatSession: ObservableObject {
         var isFailure: Bool { if case .failed = self { return true } else { return false } }
     }
 
-    nonisolated static let contextTokens = 4096
+    /// 4096 on 8 GB phones (measured), 8192 on 12 GB ones (see DeviceProfile).
+    nonisolated static let contextTokens = DeviceProfile.current.contextTokens
     nonisolated static let replyTokens = 512
 
     @Published var selectedModel: ModelFamily
@@ -67,6 +68,8 @@ final class ChatSession: ObservableObject {
     @Published var checkLines: [String] = []
     @Published var checkMatched = false
     @Published var checking = false
+    /// True while the API server owns the engine: the app's own chat waits and nothing reloads the model.
+    @Published private(set) var serverActive = false
 
     private let queue = DispatchQueue(label: "tensorfold.engine.serial", qos: .userInitiated)
     private nonisolated(unsafe) var engine: TensorFoldEngine?
@@ -103,7 +106,7 @@ final class ChatSession: ObservableObject {
         self.selectedModel = initial
         self.cacheMB = EngineMemory.effectiveCacheMB(for: initial)
         let built = Bundle.main.executablePath.flatMap { try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date }
-        EventLog.add("app start, built \(built?.ISO8601Format() ?? "?"), model \(initial.rawValue)")
+        EventLog.add("app start, built \(built?.ISO8601Format() ?? "?"), model \(initial.rawValue), \(DeviceProfile.current.summary), context \(Self.contextTokens)")
     }
 
     private func autochatPrompt() -> String? {
@@ -115,7 +118,7 @@ final class ChatSession: ObservableObject {
     }
 
     func switchModel(to family: ModelFamily) {
-        guard family != selectedModel, phase != .generating, phase != .loading else { return }
+        guard family != selectedModel, phase != .generating, phase != .loading, !serverActive else { return }
         UserDefaults.standard.set(family.rawValue, forKey: "tf.selectedModel")
         selectedModel = family
         cacheMB = EngineMemory.effectiveCacheMB(for: family)
@@ -126,6 +129,7 @@ final class ChatSession: ObservableObject {
     }
 
     func updateCacheMB(_ newMB: Int) {
+        guard !serverActive else { return }
         UserDefaults.standard.set(newMB, forKey: selectedModel.cacheDefaultsKey)
         cacheMB = EngineMemory.effectiveCacheMB(for: selectedModel, requestedMB: newMB)
         if phase == .ready || phase.isFailure {
@@ -134,7 +138,7 @@ final class ChatSession: ObservableObject {
     }
 
     func reload() {
-        guard phase != .generating, phase != .loading else { return }
+        guard phase != .generating, phase != .loading, !serverActive else { return }
         let old = engine
         engine = nil
         phase = .idle
@@ -157,7 +161,7 @@ final class ChatSession: ObservableObject {
         let effectiveCache = EngineMemory.effectiveCacheMB(for: family, requestedMB: cacheMB)
         cacheMB = effectiveCache
         phase = .loading
-        status = "loading \(family.shortName) · cache \(EngineMemory.formatMB(effectiveCache)) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
+        status = "loading \(family.shortName) · \(DeviceProfile.current.summary) · cache \(EngineMemory.formatMB(effectiveCache)) · ctx \(Self.contextTokens) · limit \(EngineMemory.formatGiB(EngineMemory.availableBytes()))"
         print("TF before load [\(family.rawValue)]: \(status), footprint \(EngineMemory.formatGiB(EngineMemory.footprint().now)), thermal \(ProcessInfo.processInfo.thermalState.rawValue)")
 
         let config = EngineConfig(modelDir: dir, contextTokens: Self.contextTokens, cacheMB: effectiveCache)
@@ -203,7 +207,7 @@ final class ChatSession: ObservableObject {
 
     func send(_ rawText: String) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard phase == .ready, !text.isEmpty, let eng = engine else { return }
+        guard phase == .ready, !serverActive, !text.isEmpty, let eng = engine else { return }
         messages.append(ChatMessage(role: .user, text: text))
         messages.append(ChatMessage(role: .assistant, text: ""))
         let index = messages.count - 1
@@ -299,7 +303,7 @@ final class ChatSession: ObservableObject {
     }
 
     func newChat() {
-        guard phase == .ready, let eng = engine else { return }
+        guard phase == .ready, !serverActive, let eng = engine else { return }
         messages = []
         queue.async {
             do {
@@ -311,8 +315,44 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    /// Hands the engine to the API server (`on`) or back to the app's chat. Either way the chat on screen is cleared
+    /// and the engine forgets its conversation and reads the system message again; `then` runs on the engine's queue
+    /// once that is done, ahead of any request, with true when the engine holds no conversation (also when no model is
+    /// loaded yet: a model loads with none).
+    func setServing(_ on: Bool, then: @escaping @Sendable (_ fresh: Bool) -> Void) {
+        guard on != serverActive, phase != .generating else { return }
+        serverActive = on
+        messages = []
+        let eng = engine
+        EventLog.add("api server \(on ? "takes" : "hands back") the engine")
+        queue.async {
+            var fresh = true
+            if let eng {
+                do {
+                    try eng.reset()
+                    _ = eng.prime()
+                } catch {
+                    fresh = false
+                    EventLog.add("api server: engine reset failed: \(error.localizedDescription)")
+                }
+            }
+            then(fresh)
+        }
+    }
+
+    /// Runs `work` on the engine's queue, after everything queued before it, with the engine loaded now (nil if none).
+    func onEngineQueue(_ work: @escaping @Sendable (TensorFoldEngine?) -> Void) {
+        let eng = engine
+        queue.async { work(eng) }
+    }
+
+    /// The loaded model's folder name, the id the API server reports.
+    var modelID: String {
+        ModelDiscovery.directory(for: selectedModel)?.lastPathComponent ?? selectedModel.displayName
+    }
+
     func greedyCheck() {
-        guard phase == .ready || phase.isFailure || phase == .idle else { return }
+        guard phase == .ready || phase.isFailure || phase == .idle, !serverActive else { return }
         let family = selectedModel
         guard let dir = ModelDiscovery.directory(for: family) else { return }
         checking = true

@@ -29,29 +29,36 @@ public enum ModelFamily: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var cacheDefaultsKey: String {
-        switch self {
+        switch (self, DeviceProfile.current.memoryClass) {
         // ".v2": the measured defaults changed on 8 Dec 2026; a size stored under the old key is not carried over.
-        case .qwen4: return "tf.qwen4.expertCacheMB.v2"
+        case (.qwen4, .gb8): return "tf.qwen4.expertCacheMB.v2"
+        // Its own key, so a size picked on an 8 GB phone does not follow a backup onto a 12 GB one.
+        case (.qwen4, .gb12): return "tf.qwen4.expertCacheMB.v2.12gb"
         }
     }
 
     public var defaultCacheMB: Int {
-        switch self {
+        switch (self, DeviceProfile.current.memoryClass) {
         // Sizes of the fastest measured runs on the iPhone 16 Pro Max (8 Dec 2026).
-        case .qwen4: return 1536
+        case (.qwen4, .gb8): return 1536
+        // Not measured yet: twice the 8 GB size, about 6 GB peak with the engine, half of a 12 GB phone's RAM.
+        case (.qwen4, .gb12): return 3072
         }
     }
 
     public var cacheChoicesMB: [Int] {
-        switch self {
-        case .qwen4: return [256, 512, 1024, 1536, 2048, 2560, 3072]
+        switch (self, DeviceProfile.current.memoryClass) {
+        case (.qwen4, .gb8): return [256, 512, 1024, 1536, 2048, 2560, 3072]
+        case (.qwen4, .gb12): return [512, 1024, 1536, 2048, 3072, 4096, 5120, 6144]
         }
     }
 
-    /// Estimated non-cache engine RAM footprint (MB) at 4K context, used to cap cache safely below jetsam.
-    public var engineNeedMB: Int {
+    /// Estimated non-cache engine RAM footprint (MB) at `contextTokens`, used to cap cache safely below jetsam.
+    /// 2900 MB is the 4K-context figure; each further 1K tokens is counted at 128 MB, more than this model's
+    /// attention keeps per token (most of its layers are linear attention), so a longer context errs on the safe side.
+    public func engineNeedMB(contextTokens: Int) -> Int {
         switch self {
-        case .qwen4: return 2900
+        case .qwen4: return 2900 + max(0, contextTokens - 4096) / 1024 * 128
         }
     }
 
@@ -175,7 +182,8 @@ public enum EngineMemory {
         let want = requestedMB ?? (stored > 0 ? stored : family.defaultCacheMB)
         let availableMB = Int(availableBytes() / 1048576)
         guard availableMB > 0 else { return want }
-        let fits = max(128, (availableMB - family.engineNeedMB) / 64 * 64)
+        let need = family.engineNeedMB(contextTokens: DeviceProfile.current.contextTokens)
+        let fits = max(128, (availableMB - need) / 64 * 64)
         return min(want, fits)
     }
 }
@@ -368,6 +376,7 @@ public final class Qwen4Engine: TensorFoldEngine, @unchecked Sendable {
         let fp = EngineMemory.footprint()
         var lines: [String] = [
             "model: \(config.modelDir.lastPathComponent)",
+            "device: \(DeviceProfile.current.summary)",
             "cache: \(EngineMemory.formatMB(config.cacheMB))",
             "limit: \(EngineMemory.formatGiB(EngineMemory.availableBytes())) available"
         ]

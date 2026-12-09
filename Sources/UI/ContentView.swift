@@ -75,12 +75,15 @@ struct Bubble: View {
 struct ContentView: View {
     @StateObject var chat = ChatSession()
     @StateObject var voice = VoiceChat()
+    @StateObject var server = APIServer()
+    @Environment(\.scenePhase) private var scenePhase
     @State var input = ""
     @State var showCheck = false
     @ObservedObject var downloads = ModelDownloadCenter.shared
     @State var downloadFamily: ModelFamily?
     @State var showModels = false
     @State var showAcknowledgements = false
+    @State var showServer = false
     @FocusState var focused: Bool
 
     private let starterPrompts = [
@@ -121,7 +124,11 @@ struct ContentView: View {
                     }
 
                     telemetryBar
-                    composerBar
+                    if chat.serverActive {
+                        ServerBanner(server: server) { showServer = true }
+                    } else {
+                        composerBar
+                    }
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -164,7 +171,7 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .disabled(chat.phase == .generating || chat.phase == .loading)
+                    .disabled(chat.phase == .generating || chat.phase == .loading || chat.serverActive)
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -174,7 +181,7 @@ struct ContentView: View {
                             .font(.system(size: 15, weight: .medium))
                     }
                     .tint(TFTheme.lavender)
-                    .disabled(chat.phase != .ready || chat.messages.isEmpty)
+                    .disabled(chat.phase != .ready || chat.messages.isEmpty || chat.serverActive)
                     .accessibilityLabel("New chat")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -209,7 +216,7 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        .disabled(chat.phase == .generating || chat.phase == .loading)
+                        .disabled(chat.phase == .generating || chat.phase == .loading || chat.serverActive)
                         Divider()
                         Button {
                             showCheck = true
@@ -217,7 +224,7 @@ struct ContentView: View {
                         } label: {
                             Label("Run greedy check", systemImage: "checkmark.shield")
                         }
-                        .disabled(chat.phase == .generating || chat.phase == .loading)
+                        .disabled(chat.phase == .generating || chat.phase == .loading || chat.serverActive)
                         if !chat.checkLines.isEmpty {
                             Button {
                                 showCheck = true
@@ -230,6 +237,11 @@ struct ContentView: View {
                             showModels = true
                         } label: {
                             Label("Models", systemImage: "arrow.down.circle")
+                        }
+                        Button {
+                            showServer = true
+                        } label: {
+                            Label(server.enabled ? "API server (on)" : "API server", systemImage: "network")
                         }
                         Button {
                             showAcknowledgements = true
@@ -291,14 +303,25 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showModels) { ModelsSheet(chat: chat, downloads: downloads) }
             .sheet(isPresented: $showAcknowledgements) { AcknowledgementsView(downloads: downloads) }
+            .sheet(isPresented: $showServer) { ServerSheet(server: server, chat: chat) }
             .onChange(of: downloads.changes) { _, _ in modelsChanged() }
         }
         .preferredColorScheme(.dark)
         .onAppear {
             voice.attach(chat)
             chat.load()
+            server.attach(chat)
         }
         .onChange(of: voice.transcript) { _, heard in input = heard }
+        .onChange(of: chat.serverActive) { _, serving in
+            if serving {
+                voice.standDown()
+                focused = false
+                input = ""
+            }
+        }
+        // iOS stops a background app's GPU work: the server pauses in the background and resumes in front.
+        .onChange(of: scenePhase) { _, phase in server.appActive(phase != .background) }
     }
 
     private var backgroundBackdrop: some View {
@@ -511,6 +534,12 @@ struct ContentView: View {
                 .padding(16)
                 .background(TFTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.red.opacity(0.35), lineWidth: 1))
+
+            case .ready where chat.serverActive:
+                Text("The API server is using the model. Turn it off to chat here.")
+                    .font(.footnote)
+                    .foregroundStyle(TFTheme.textMuted)
+                    .multilineTextAlignment(.center)
 
             case .ready:
                 VStack(spacing: 8) {
