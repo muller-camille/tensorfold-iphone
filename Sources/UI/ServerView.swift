@@ -37,7 +37,7 @@ struct ServerSheet: View {
     }
 
     private var switchCard: some View {
-        TFCard(title: "OpenAI-compatible API (llama.cpp server style)") {
+        TFCard(title: "OpenAI and Ollama compatible API") {
             Toggle(isOn: Binding(get: { server.enabled }, set: { $0 ? server.start() : server.stop() })) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(server.enabled ? "Serving \(chat.selectedModel.displayName)" : "Off")
@@ -89,7 +89,8 @@ struct ServerSheet: View {
                     .foregroundStyle(TFTheme.textSoft)
             }
             ForEach(server.addresses) { address in
-                CopyRow(label: address.kind, value: address.baseURL)
+                CopyRow(label: "\(address.kind) · OpenAI, llama.cpp clients", value: address.baseURL)
+                CopyRow(label: "\(address.kind) · Ollama clients", value: address.ollamaURL)
             }
             Button {
                 server.refreshAddresses()
@@ -119,28 +120,47 @@ struct ServerSheet: View {
                     .font(.caption)
                     .foregroundStyle(TFTheme.hotpink)
             }
+            Text("Most Ollama apps and the ollama command send no key: turn the key off for them, on a network you trust.")
+                .font(.caption)
+                .foregroundStyle(TFTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var exampleCard: some View {
         let base = server.addresses.first?.baseURL ?? "http://PHONE:\(APIServer.port)/v1"
+        let ollama = server.addresses.first?.ollamaURL ?? "http://PHONE:\(APIServer.port)"
         let auth = server.requireKey ? " \\\n  -H 'Authorization: Bearer \(server.apiKey)'" : ""
         let curl = "curl \(base)/chat/completions" + auth + " \\\n  -H 'Content-Type: application/json' \\\n"
             + "  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"stream\":true}'"
+        let ollamaHost = ollama.replacingOccurrences(of: "http://", with: "")
+        let ollamaRun = server.requireKey
+            ? "curl \(ollama)/api/chat -H 'Authorization: Bearer \(server.apiKey)' \\\n  -d '{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'"
+            : "OLLAMA_HOST=\(ollamaHost) ollama run qwen4 \"Hello!\""
         return TFCard(title: "Try it from another device") {
-            Text(curl)
+            example(curl)
+            Text("Any OpenAI client works: base URL \(base), model \"\(chat.modelID)\" (any name is accepted).")
+                .font(.caption)
+                .foregroundStyle(TFTheme.textMuted)
+            example(ollamaRun)
+            Text("Ollama clients: server \(ollama), any model name.")
+                .font(.caption)
+                .foregroundStyle(TFTheme.textMuted)
+        }
+    }
+
+    private func example(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(text)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(TFTheme.textSoft)
                 .textSelection(.enabled)
             Button {
-                UIPasteboard.general.string = curl
+                UIPasteboard.general.string = text
             } label: {
                 Label("Copy", systemImage: "doc.on.doc").font(.caption)
             }
             .tint(TFTheme.lavender)
-            Text("Any OpenAI client works: base URL \(base), model \"\(chat.modelID)\" (any name is accepted).")
-                .font(.caption)
-                .foregroundStyle(TFTheme.textMuted)
         }
     }
 
@@ -164,7 +184,7 @@ struct ServerSheet: View {
                 note("Keep the app open: iOS does not let apps use the GPU in the background, so the server pauses when you leave the app and resumes when you return. The screen stays on while it serves.")
                 note("One request at a time; others wait their turn. The app's own chat is paused while the server is on.")
                 note("A request that continues the previous conversation only has its new message read, so follow-ups answer quickly. A different conversation is read from the start.")
-                note("Text chat only: POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health. No raw completions, images or tool calls.")
+                note("Text chat only. OpenAI: POST /v1/chat/completions, GET /v1/models. Ollama: /api/chat, /api/generate, /api/tags, /api/show, /api/ps. No raw prompts, images, tool calls, structured output, embeddings or model downloads.")
                 note("Context: \(ChatSession.contextTokens) tokens per conversation on this \(DeviceProfile.current.summary).")
             }
         }

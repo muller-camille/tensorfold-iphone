@@ -20,6 +20,9 @@ public struct APIError: Error, Equatable, Sendable {
 
     public var response: HTTPResponse { .json(status: status, object) }
 
+    /// Ollama's error shape: `{"error": "..."}`.
+    public var ollamaResponse: HTTPResponse { .json(status: status, ["error": message]) }
+
     static func badRequest(_ message: String, code: String? = nil) -> APIError {
         APIError(status: 400, message: message, code: code)
     }
@@ -54,20 +57,13 @@ public struct ChatRequest: Equatable, Sendable {
     /// llama.cpp's `cache_prompt`: false asks for the conversation to be read again from the start.
     public var cachePrompt: Bool
 
+    public var turn: TurnRequest {
+        TurnRequest(messages: messages, stream: stream, maxTokens: maxTokens, temperature: temperature, stop: stop,
+                    cachePrompt: cachePrompt)
+    }
+
     public static func decode(_ body: Data) throws -> ChatRequest {
-        let wire: Wire
-        do {
-            wire = try JSONDecoder().decode(Wire.self, from: body)
-        } catch let error as APIError {
-            throw error
-        } catch DecodingError.keyNotFound(let key, _) {
-            throw APIError.badRequest("missing field '\(key.stringValue)'")
-        } catch DecodingError.typeMismatch(_, let context), DecodingError.valueNotFound(_, let context) {
-            let path = context.codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }.joined(separator: ".")
-            throw APIError.badRequest("unexpected value at '\(path)'")
-        } catch {
-            throw APIError.badRequest("the body is not valid JSON")
-        }
+        let wire = try decodeBody(Wire.self, body)
         if let n = wire.n, n != 1 { throw APIError.badRequest("only n = 1 is supported", code: "unsupported_value") }
         guard !wire.messages.isEmpty else { throw APIError.badRequest("'messages' is empty") }
         var messages: [APIMessage] = []
@@ -107,7 +103,7 @@ public struct ChatRequest: Equatable, Sendable {
         var max_completion_tokens: Int?
         var n_predict: Int?
         var temperature: Double?
-        var stop: Stop?
+        var stop: StopField?
         var cache_prompt: Bool?
         var n: Int?
     }
@@ -155,21 +151,38 @@ public struct ChatRequest: Equatable, Sendable {
             }
         }
     }
+}
 
-    private enum Stop: Decodable {
-        case one(String)
-        case many([String])
+/// Decodes a request body, turning decoding errors into a 400 that names the field.
+func decodeBody<T: Decodable>(_ type: T.Type, _ body: Data) throws -> T {
+    do {
+        return try JSONDecoder().decode(type, from: body)
+    } catch let error as APIError {
+        throw error
+    } catch DecodingError.keyNotFound(let key, _) {
+        throw APIError.badRequest("missing field '\(key.stringValue)'")
+    } catch DecodingError.typeMismatch(_, let context), DecodingError.valueNotFound(_, let context) {
+        let path = context.codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }.joined(separator: ".")
+        throw APIError.badRequest("unexpected value at '\(path)'")
+    } catch {
+        throw APIError.badRequest("the body is not valid JSON")
+    }
+}
 
-        init(from decoder: Decoder) throws {
-            let c = try decoder.singleValueContainer()
-            if let s = try? c.decode(String.self) { self = .one(s) } else { self = .many(try c.decode([String].self)) }
-        }
+/// A stop sequence or a list of them, as both APIs allow.
+enum StopField: Decodable {
+    case one(String)
+    case many([String])
 
-        var values: [String] {
-            switch self {
-            case .one(let s): return [s]
-            case .many(let a): return a
-            }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let s = try? c.decode(String.self) { self = .one(s) } else { self = .many(try c.decode([String].self)) }
+    }
+
+    var values: [String] {
+        switch self {
+        case .one(let s): return [s]
+        case .many(let a): return a
         }
     }
 }
