@@ -15,7 +15,7 @@
   <a href="#measured-numbers">Measured Numbers</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="#getting-a-model-without-a-cable">Model Download</a> ·
-  <a href="#api-server-openai-and-llamacpp-compatible">API Server</a> ·
+  <a href="#api-server-openai-llamacpp-and-ollama-compatible">API Server</a> ·
   <a href="#iphone-17-pro-and-other-12-gb-iphones">iPhone 17 Pro</a> ·
   <a href="#licences">Licences</a>
 </p>
@@ -50,7 +50,7 @@ A spoken, hands-free conversation with the phone in airplane mode, recorded on a
 
 ![TensorFold for iPhone: On-Device Voice and Chat Pipeline](docs/img/app-overview.png)
 
-No cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone. An optional [API server](#api-server-openai-and-llamacpp-compatible), off until you turn it on, lets your own computers on the same network use the model too.
+No cloud calls: the 35B language model, speech recognition, and spoken replies all run locally on your iPhone. An optional [API server](#api-server-openai-llamacpp-and-ollama-compatible), off until you turn it on, lets your own computers on the same network use the model too.
 
 - **On-device voice chat (`Sources/Voice/`):** `SpeechCapture` streams microphone input through Apple's on-device `SFSpeechRecognizer` (network disabled). `SentenceChunker` splits streamed tokens into speakable sentences, `SpokenLanguage` picks a natural on-device voice per sentence, and `VoiceChat` speaks answers aloud via `AVSpeechSynthesizer` while the model is still generating. A spoken question starts a hands-free conversation: after each answer has been read out the microphone opens again by itself, until nothing is said for 10 seconds. Tap the mic button or Stop to interrupt.
 - **Flash-streamed 35B engine (`Sources/Engine/`):** `Qwen4Engine` adapts the prebuilt `libtfqwen4.a` Metal engine through a clean Swift protocol (`load`, `generate`, `reset`, `close`, `greedyCheck`, memory telemetry). Only the active routed experts are streamed from flash into a bounded expert cache (`1536 MB`), keeping peak memory around `4.3 GiB`.
@@ -113,7 +113,7 @@ The iPhone 17 Pro, 17 Pro Max and iPhone Air have 12 GB of RAM instead of 8 GB. 
 | `Sources/UI/` | Chat interface, expert cache menu, live telemetry bar (prefill, decode tok/s, peak memory), voice picker, model download sheet, and greedy reference check |
 | `Sources/Voice/` | On-device `SpeechCapture`, `SentenceChunker`, `SpokenLanguage`, and `VoiceChat` (no network) |
 | `Sources/Models/` | Pinned-manifest resumable HTTP Range downloader (`Sources/Models/Core`) and background `URLSession` coordinator (`ModelDownloadCenter.swift`) |
-| `Sources/Server/` | Optional OpenAI-compatible API server: protocol logic in `Core` (tested on macOS and Linux), `NWListener` server in `APIServer.swift`, its sheet in `Sources/UI/ServerView.swift` |
+| `Sources/Server/` | Optional API server (OpenAI and Ollama APIs): protocol logic in `Core` (tested on macOS and Linux), `NWListener` server in `APIServer.swift`, its sheet in `Sources/UI/ServerView.swift` |
 | `Sources/Engine/DeviceProfile.swift` | RAM class of the phone (8 GB or 12 GB), which sets the default expert cache, the cache menu and the context length |
 | `ENGINE_PINS.json` | Exact engine repository, branch, and commit (`498b8e12b`) this app is built against |
 
@@ -188,11 +188,18 @@ A model that is not already in **Documents** can be downloaded inside the app (m
 
 ---
 
-## API Server (OpenAI and llama.cpp compatible)
+## API Server (OpenAI, llama.cpp and Ollama compatible)
 
-*(Unit tested, and checked over a real socket with curl and the official OpenAI Python SDK against a stand-in engine on Linux; not yet run on an iPhone.)*
+*(Unit tested, and checked over a real socket against a stand-in engine on Linux with curl, the official OpenAI Python SDK and the official `ollama` Python library; not yet run on an iPhone.)*
 
-Turn on **API server** in the menu and other devices on the same Wi-Fi (or on the phone's Personal Hotspot) can use the model through the OpenAI chat API, which llama.cpp's `llama-server` and TensorFold's desktop `tensorfold serve` also speak. The sheet shows the base URL (`http://PHONE-IP:8080/v1`), the API key and a ready-to-copy `curl` line.
+Turn on **API server** in the menu and other devices on the same Wi-Fi (or on the phone's Personal Hotspot) can use the model through two APIs on one port:
+
+- **OpenAI's chat API**, which llama.cpp's `llama-server` and TensorFold's desktop `tensorfold serve` also speak, at `http://PHONE-IP:8080/v1`
+- **Ollama's API** at `http://PHONE-IP:8080` (no `/v1`), for the `ollama` command, its Python and JavaScript libraries, Open WebUI and other Ollama apps
+
+The sheet shows both base URLs, the API key and ready-to-copy examples.
+
+### OpenAI and llama.cpp
 
 ```sh
 curl http://192.168.1.23:8080/v1/chat/completions \
@@ -212,17 +219,42 @@ reply = client.chat.completions.create(model="qwen4", messages=[{"role": "user",
 | `GET /v1/models` | The loaded model and its context length |
 | `GET /health`, `GET /` | Open without a key; `/health` answers 503 while the model loads |
 
-How it maps onto the phone engine:
+- **Not supported:** raw completions (`/v1/completions` answers 501: the engine only runs chat turns), images, tool calls, `n` > 1. `top_p`, `top_k`, `seed` and penalties are ignored (the engine samples with top-k 20, top-p 0.95), and so is `model`.
+
+### Ollama
+
+```sh
+OLLAMA_HOST=192.168.1.23:8080 ollama run qwen4 "Hello!"     # with the key turned off
+```
+
+```python
+from ollama import Client
+client = Client(host="http://192.168.1.23:8080", headers={"Authorization": "Bearer tf-..."})
+reply = client.chat(model="qwen4", messages=[{"role": "user", "content": "Hello!"}])
+```
+
+| Route | |
+| --- | --- |
+| `POST /api/chat` | Streams newline-delimited JSON unless `"stream": false`, as Ollama does. `options.temperature`, `options.num_predict` (-1 means the server's default, 1024), `options.stop`. The last object carries `done_reason` and the durations in nanoseconds (`prompt_eval_count`, `eval_count`, ...). A request with no messages answers at once with `done_reason: "load"` |
+| `POST /api/generate` | `prompt` and `system` as one turn of its own; each request starts the conversation over |
+| `GET /api/tags`, `GET /api/ps`, `POST /api/show` | The loaded model, whatever name is asked for: size on disk, `qwen4` family, `NVFP4`, its context length in `model_info` and the `completion` capability |
+| `GET /api/version`, `HEAD /` | Open without a key, for clients that check the server is up |
+
+- **Keys:** the `ollama` command and most Ollama apps send no key. Turn **Require the key** off for them, on a network you trust. Clients that can send a header (the Python and JavaScript libraries, Open WebUI) work with the key on.
+- **Refused with a clear error:** `format` (structured output), images, `raw` prompts, `suffix` (fill in the middle), custom `template`s (400); `/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`, `/api/embed`, `/api/embeddings` and blobs (501), because the phone serves the one model loaded in the app. `tools`, `think`, `keep_alive` and other options are ignored. `/api/version` reports 0.40.21, the Ollama release current when these routes were written.
+
+### How requests map onto the phone engine
+
+The same for both APIs:
 
 - **One conversation, reused.** The engine keeps one conversation and reads only the tokens it has not seen. When a request is the previous conversation plus one new user message (what chat clients send), only that new message is read, so follow-ups start about as fast as in the app. Any other request, such as a different conversation, an edited history or a regenerated answer, starts over: the engine forgets, and the request is read as one message.
 - **System message.** The engine's own system message is fixed when the model loads. A request's system message goes at the start of its first user message, and earlier turns of a conversation that starts over go in as a transcript.
 - **One at a time.** Requests wait their turn. The app's own chat and voice pause while the server is on, and the model cannot be switched or reloaded.
 - **App in front only.** iOS does not let a background app use the GPU, so the server pauses when you leave the app and resumes when you return. The screen stays on while it serves.
 - **Key on by default.** Send `Authorization: Bearer KEY` (or `x-api-key`). The key can be turned off or replaced in the sheet. iOS asks once for local network access.
-- **Not supported:** raw completions (`/v1/completions` answers 501: the engine only runs chat turns), images, tool calls, `n` > 1. `top_p`, `top_k`, `seed` and penalties are ignored (the engine samples with top-k 20, top-p 0.95), and so is `model`.
 - **Headless runs:** `TF_SERVER=1` turns the server on at launch, `TF_SERVER_KEY` sets the key for that run, `TF_SERVER_OPEN=1` needs none and `TF_SERVER_PORT` changes the port.
 
-Code: `Sources/Server/Core` (HTTP parsing, the OpenAI and llama.cpp JSON, the conversation mirror, stop sequences; no Apple frameworks, tested by `swift test` on macOS and Linux) and `Sources/Server/APIServer.swift` (the `NWListener`, connections, the engine queue).
+Code: `Sources/Server/Core` (HTTP parsing, the OpenAI, llama.cpp and Ollama JSON, the conversation mirror, stop sequences; no Apple frameworks, tested by `swift test` on macOS and Linux) and `Sources/Server/APIServer.swift` (the `NWListener`, connections, the engine queue).
 
 ---
 

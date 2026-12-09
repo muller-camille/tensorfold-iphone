@@ -4,9 +4,9 @@ import Foundation
 import Network
 import UIKit
 
-/// The phone as an OpenAI-compatible server, the API that llama.cpp's `llama-server` and TensorFold's desktop
-/// `tensorfold serve` also speak: other devices on the same network (or on the phone's Personal Hotspot) send chat
-/// requests to the model loaded in the app, at `http://PHONE:8080/v1`.
+/// The phone as a server for the model loaded in the app: other devices on the same network (or on the phone's
+/// Personal Hotspot) send it chat requests. Two APIs on one port: OpenAI's, which llama.cpp's `llama-server` and
+/// TensorFold's desktop `tensorfold serve` also speak, at `http://PHONE:8080/v1`, and Ollama's at `http://PHONE:8080`.
 ///
 /// It is off until turned on, needs an API key by default, and runs only while the app is in front: iOS does not let
 /// a background app use the GPU, so the listener stops when the app leaves the screen and starts again when it
@@ -29,6 +29,8 @@ final class APIServer: ObservableObject {
             return interface == "en0" ? "Wi-Fi" : interface
         }
         var baseURL: String { "http://\(ip):\(APIServer.port)/v1" }
+        /// Ollama clients take the server without /v1.
+        var ollamaURL: String { "http://\(ip):\(APIServer.port)" }
     }
 
     struct LogLine: Identifiable {
@@ -64,6 +66,8 @@ final class APIServer: ObservableObject {
     private var inBackground = false
     private var retry: Task<Void, Never>?
     private var phaseWatch: AnyCancellable?
+    /// The model folder's size and date, read once per folder.
+    private var detailsCache: (path: String, details: ModelDetails)?
     private nonisolated let netQueue = DispatchQueue(label: "tensorfold.api.net")
     private nonisolated let desk = LockedBox(APIFrontDesk(apiKey: nil, modelID: "", contextTokens: ChatSession.contextTokens, ready: false))
     private nonisolated let open = LockedBox([ObjectIdentifier: APIConnection]())
@@ -197,11 +201,37 @@ final class APIServer: ObservableObject {
         let ready = enabled && chat.serverActive && chat.phase == .ready
         let modelID = chat.modelID
         let key = requireKey ? apiKey : nil
+        let details = modelDetails(chat)
         desk.withValue { desk in
             desk.apiKey = key
             desk.modelID = modelID
             desk.ready = ready
+            desk.details = details
         }
+    }
+
+    /// What Ollama's model list and show routes report about the model.
+    private func modelDetails(_ chat: ChatSession) -> ModelDetails {
+        var details: ModelDetails
+        switch chat.selectedModel {
+        case .qwen4: details = ModelDetails(family: "qwen4", parameterSize: "35B-A3B", quantization: "NVFP4")
+        }
+        guard let dir = ModelDiscovery.directory(for: chat.selectedModel) else { return details }
+        if let cached = detailsCache, cached.path == dir.path { return cached.details }
+        let fm = FileManager.default
+        var size: Int64 = 0
+        let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey]
+        if let files = fm.enumerator(at: dir, includingPropertiesForKeys: keys) {
+            for case let url as URL in files {
+                guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+                size += Int64(values.fileSize ?? 0)
+            }
+        }
+        details.sizeBytes = size
+        let config = dir.appendingPathComponent("config.json").path
+        if let date = (try? fm.attributesOfItem(atPath: config))?[.modificationDate] as? Date { details.modifiedAt = date }
+        detailsCache = (dir.path, details)
+        return details
     }
 
     // MARK: Requests (network queue)
@@ -225,14 +255,14 @@ final class APIServer: ObservableObject {
                 let line = "\(request.method) \(request.path) → \(response.status)"
                 Task { @MainActor [weak self] in self?.note(line, failed: true) }
             }
-        case .chat(let body):
-            Task { @MainActor [weak self] in self?.runChat(body, connection) }
+        case .chat(let body, let api):
+            Task { @MainActor [weak self] in self?.runChat(body, api, connection) }
         }
     }
 
-    private func runChat(_ body: Data, _ connection: APIConnection) {
+    private func runChat(_ body: Data, _ api: ChatAPI, _ connection: APIConnection) {
         guard let chat, chat.serverActive else {
-            connection.write(APIError(status: 503, message: "the server is stopping", type: "unavailable_error").response.serialized())
+            connection.write(api.errorFormat(APIError(status: 503, message: "the server is stopping", type: "unavailable_error")).serialized())
             connection.finish()
             return
         }
@@ -245,11 +275,12 @@ final class APIServer: ObservableObject {
             var summary = ServedSummary()
             if let engine {
                 service.settings.modelID = modelID
-                summary = service.handle(body: body, runner: EngineRunner(engine: engine, contextTokens: context), sink: connection)
+                summary = service.handle(body: body, api: api, runner: EngineRunner(engine: engine, contextTokens: context), sink: connection)
             } else {
                 let error = APIError(status: 503, message: "the model is not loaded", type: "unavailable_error")
-                connection.write(error.response.serialized())
+                connection.write(api.errorFormat(error).serialized())
                 connection.finish()
+                summary.api = api
                 summary.status = 503
                 summary.error = error.message
             }
@@ -262,7 +293,7 @@ final class APIServer: ObservableObject {
     private func finished(_ s: ServedSummary, seconds: Double) {
         waiting -= 1
         served += 1
-        var text = "chat \(s.status)"
+        var text = "\(s.api.rawValue) \(s.status)"
         if s.status == 200 {
             text += " · \(s.generatedTokens) tok" + String(format: " %.1f tok/s", s.decodeTokensPerSecond)
             text += " · read \(s.promptTokensRead)" + (s.reused ? " of \(s.promptTokens) (continued)" : "")

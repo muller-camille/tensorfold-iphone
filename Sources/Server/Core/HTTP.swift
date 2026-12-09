@@ -142,6 +142,8 @@ public struct HTTPResponse: Sendable {
     public var status: Int
     public var headers: [(String, String)]
     public var body: Data
+    /// The answer to a HEAD request: the head, with the body's length, and no body.
+    public var omitsBody = false
 
     public init(status: Int, headers: [(String, String)] = [], body: Data = Data()) {
         self.status = status
@@ -157,7 +159,7 @@ public struct HTTPResponse: Sendable {
         var all = headers
         all.append(("Content-Length", String(body.count)))
         var out = HTTPWire.head(status: status, headers: all)
-        out.append(body)
+        if !omitsBody { out.append(body) }
         return out
     }
 }

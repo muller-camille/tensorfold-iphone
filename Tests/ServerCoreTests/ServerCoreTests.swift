@@ -71,19 +71,27 @@ final class FakeSink: ResponseSink {
     var body: String { text.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n") }
     var json: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any] ?? [:] }
 
+    /// The body of a chunked response, its chunks joined.
+    var dechunked: String {
+        var out = Data()
+        var rest = Data(body.utf8)
+        while let lineEnd = rest.range(of: Data("\r\n".utf8)) {
+            guard let size = Int(String(decoding: rest[rest.startIndex..<lineEnd.lowerBound], as: UTF8.self), radix: 16), size > 0 else { break }
+            let start = lineEnd.upperBound
+            out.append(rest[start..<(start + size)])
+            rest = Data(rest[(start + size + 2)...])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     /// The `data:` payloads of a chunked event stream, in order.
     var events: [String] {
-        var out: [String] = []
-        var rest = Substring(body)
-        while let lineEnd = rest.range(of: "\r\n") {
-            guard let size = Int(rest[..<lineEnd.lowerBound], radix: 16), size > 0 else { break }
-            let start = lineEnd.upperBound
-            let chunk = Data(rest[start...].utf8.prefix(size))
-            out.append(contentsOf: String(decoding: chunk, as: UTF8.self).components(separatedBy: "\n\n")
-                .filter { $0.hasPrefix("data: ") }.map { String($0.dropFirst(6)) })
-            rest = Substring(String(decoding: Data(rest[start...].utf8.dropFirst(size + 2)), as: UTF8.self))
-        }
-        return out
+        dechunked.components(separatedBy: "\n\n").filter { $0.hasPrefix("data: ") }.map { String($0.dropFirst(6)) }
+    }
+
+    /// The objects of a chunked newline-delimited JSON stream, in order.
+    var lines: [[String: Any]] {
+        dechunked.split(separator: "\n").map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
     }
 }
 
@@ -364,8 +372,9 @@ final class FrontDeskTests: XCTestCase {
         XCTAssertEqual(status(desk.handle(HTTPRequest(method: "GET", path: "/v1/models/", headers: ["authorization": "Bearer tf-secret"]))), 200)
         XCTAssertEqual(status(desk.handle(HTTPRequest(method: "GET", path: "/models", headers: ["x-api-key": "tf-secret"]))), 200)
         let chat = desk.handle(HTTPRequest(method: "POST", path: "/v1/chat/completions", headers: ["authorization": "bearer tf-secret"], body: Data("{}".utf8)))
-        guard case .chat(let b) = chat else { return XCTFail() }
+        guard case .chat(let b, let api) = chat else { return XCTFail() }
         XCTAssertEqual(b, Data("{}".utf8))
+        XCTAssertEqual(api, .openAI)
         var open = desk
         open.apiKey = nil
         XCTAssertEqual(status(open.handle(HTTPRequest(method: "GET", path: "/v1/models"))), 200)
@@ -391,5 +400,179 @@ final class FrontDeskTests: XCTestCase {
         XCTAssertTrue(APIFrontDesk.constantTimeEqual("abc", "abc"))
         XCTAssertFalse(APIFrontDesk.constantTimeEqual("abc", "abcd"))
         XCTAssertFalse(APIFrontDesk.constantTimeEqual("abd", "abc"))
+    }
+}
+
+final class OllamaRequestTests: XCTestCase {
+    func testChat() throws {
+        let r = try OllamaRequest.decode(body([
+            "model": "qwen4", "messages": messages([("system", "Be brief."), ("user", "Hi")]),
+            "options": ["temperature": 0, "num_predict": 64, "stop": ["END"], "top_k": 5], "keep_alive": "5m", "format": "",
+        ]), generate: false)
+        XCTAssertEqual(r.model, "qwen4")
+        XCTAssertEqual(r.turn, TurnRequest(messages: [APIMessage(.system, "Be brief."), APIMessage(.user, "Hi")], stream: true,
+                                           maxTokens: 64, temperature: 0, stop: ["END"]))
+        let unlimited = try OllamaRequest.decode(body(["messages": messages([("user", "Hi")]), "stream": false, "options": ["num_predict": -1]]), generate: false)
+        XCTAssertEqual(unlimited.turn?.maxTokens, nil)
+        XCTAssertEqual(unlimited.turn?.stream, false)
+    }
+
+    func testGenerate() throws {
+        let r = try OllamaRequest.decode(body(["model": "qwen4", "prompt": "Why is the sky blue?", "system": "Answer in French."]), generate: true)
+        XCTAssertEqual(r.turn?.messages, [APIMessage(.system, "Answer in French."), APIMessage(.user, "Why is the sky blue?")])
+    }
+
+    func testEmptyRequestsLoad() throws {
+        XCTAssertNil(try OllamaRequest.decode(body(["model": "qwen4"]), generate: false).turn)
+        XCTAssertNil(try OllamaRequest.decode(body(["model": "qwen4", "messages": []]), generate: false).turn)
+        XCTAssertNil(try OllamaRequest.decode(body(["model": "qwen4", "prompt": ""]), generate: true).turn)
+    }
+
+    func testRefusals() {
+        func refused(_ object: [String: Any], generate: Bool) -> Bool {
+            (try? OllamaRequest.decode(body(object), generate: generate)) == nil
+        }
+        XCTAssertTrue(refused(["messages": [["role": "user", "content": "x", "images": ["aGk="]]]], generate: false))
+        XCTAssertTrue(refused(["messages": messages([("tool", "x")])], generate: false))
+        XCTAssertTrue(refused(["messages": messages([("user", "x")]), "format": "json"], generate: false))
+        XCTAssertTrue(refused(["messages": messages([("user", "x")]), "format": ["type": "object"]], generate: false))
+        XCTAssertTrue(refused(["prompt": "x", "raw": true], generate: true))
+        XCTAssertTrue(refused(["prompt": "def f(", "suffix": "return 1"], generate: true))
+        XCTAssertTrue(refused(["prompt": "x", "images": ["aGk="]], generate: true))
+        XCTAssertTrue(refused(["messages": messages([("user", "x")]), "options": ["num_predict": 0]], generate: false))
+        XCTAssertFalse(refused(["prompt": "x", "raw": false, "suffix": "", "context": [1, 2]], generate: true))
+    }
+}
+
+final class OllamaServiceTests: XCTestCase {
+    let service = ChatCompletionService(settings: .init(modelID: "Qwen4-35B-A3B-NVFP4"))
+    let engine = FakeEngine()
+
+    @discardableResult
+    func send(_ object: [String: Any], _ api: ChatAPI, sink: FakeSink = FakeSink()) -> (FakeSink, ServedSummary) {
+        (sink, service.handle(body: body(object), api: api, runner: engine, sink: sink))
+    }
+
+    func testChatStreamsLines() {
+        let (sink, summary) = send(["model": "qwen4", "messages": messages([("user", "Hi")])], .ollamaChat)
+        XCTAssertEqual(sink.status, 200)
+        XCTAssertTrue(sink.text.contains("Content-Type: application/x-ndjson\r\n"))
+        XCTAssertTrue(sink.text.hasSuffix("0\r\n\r\n"))
+        let lines = sink.lines
+        XCTAssertEqual(lines.count, 4)
+        XCTAssertEqual(lines.compactMap { ($0["message"] as? [String: Any])?["content"] as? String }.joined(), "Hello there.")
+        XCTAssertEqual(lines.dropLast().compactMap { $0["done"] as? Bool }, [false, false, false])
+        let last = lines.last ?? [:]
+        XCTAssertEqual(last["done"] as? Bool, true)
+        XCTAssertEqual(last["done_reason"] as? String, "stop")
+        XCTAssertEqual(last["model"] as? String, "qwen4", "the model name the client asked for is echoed")
+        XCTAssertEqual(last["eval_count"] as? Int, 4)
+        XCTAssertEqual(last["prompt_eval_count"] as? Int, 1)
+        XCTAssertEqual(last["eval_duration"] as? Int, 1_000_000_000)
+        XCTAssertNotNil(last["total_duration"] as? Int)
+        XCTAssertTrue((last["created_at"] as? String)?.hasSuffix("Z") ?? false)
+        XCTAssertEqual(summary.api, .ollamaChat)
+    }
+
+    func testChatWholeAndContinued() {
+        send(["messages": messages([("user", "Hi")]), "stream": false], .ollamaChat)
+        let (sink, summary) = send(["messages": messages([("user", "Hi"), ("assistant", "Hello there."), ("user", "More")]), "stream": false,
+                                    "options": ["num_predict": 2]], .ollamaChat)
+        XCTAssertTrue(summary.reused)
+        XCTAssertEqual(engine.turns, ["Hi", "More"])
+        XCTAssertTrue(sink.text.contains("Content-Type: application/json\r\n"))
+        let json = sink.json
+        XCTAssertEqual((json["message"] as? [String: Any])?["content"] as? String, "Hello there")
+        XCTAssertEqual(json["done_reason"] as? String, "length")
+        XCTAssertEqual(json["model"] as? String, "Qwen4-35B-A3B-NVFP4", "no model asked for: the loaded one")
+    }
+
+    func testGenerate() {
+        let (sink, _) = send(["prompt": "Hi", "system": "Be brief.", "stream": false], .ollamaGenerate)
+        XCTAssertEqual(sink.json["response"] as? String, "Hello there.")
+        XCTAssertNil(sink.json["message"])
+        XCTAssertEqual(engine.turns, ["Be brief.\n\nHi"])
+        let (streamed, _) = send(["prompt": "Again"], .ollamaGenerate)
+        XCTAssertEqual(streamed.lines.compactMap { $0["response"] as? String }.joined(), "Hello there.")
+        XCTAssertEqual(engine.resets, 2, "every generate request stands alone")
+    }
+
+    func testLoadRequestRunsNothing() {
+        let (sink, summary) = send(["model": "qwen4", "messages": []], .ollamaChat)
+        XCTAssertEqual(sink.status, 200)
+        XCTAssertEqual(sink.json["done"] as? Bool, true)
+        XCTAssertEqual(sink.json["done_reason"] as? String, "load")
+        XCTAssertTrue(engine.turns.isEmpty)
+        XCTAssertEqual(summary.status, 200)
+    }
+
+    func testErrorsInOllamaShape() {
+        let (sink, _) = send(["messages": messages([("user", "x")]), "format": "json"], .ollamaChat)
+        XCTAssertEqual(sink.status, 400)
+        XCTAssertNotNil(sink.json["error"] as? String)
+        let (late, _) = send(["messages": messages([("assistant", "x")])], .ollamaChat)
+        XCTAssertEqual(late.status, 400)
+        XCTAssertNotNil(late.json["error"] as? String, "a conversation refused after decoding is answered in Ollama's shape too")
+        engine.contextTokens = 10
+        let (full, _) = send(["messages": messages([("user", "Hi")]), "options": ["num_predict": 50]], .ollamaChat)
+        XCTAssertEqual(full.lines.last?["error"] as? String,
+                       "the conversation plus the reply length asked for (10 tokens) does not fit in the 10-token context: start a new conversation or ask for a shorter reply")
+    }
+}
+
+final class OllamaFrontDeskTests: XCTestCase {
+    let desk = APIFrontDesk(apiKey: "tf-secret", modelID: "Qwen4-35B-A3B-NVFP4", contextTokens: 8192, ready: true,
+                            details: ModelDetails(family: "qwen4", parameterSize: "35B-A3B", quantization: "NVFP4", sizeBytes: 46_900_000_000))
+    let auth = ["authorization": "Bearer tf-secret"]
+
+    func response(_ action: APIFrontDesk.Action) -> HTTPResponse? {
+        if case .respond(let r) = action { return r }
+        return nil
+    }
+
+    func json(_ r: HTTPResponse?) -> [String: Any] {
+        r.flatMap { (try? JSONSerialization.jsonObject(with: $0.body)) as? [String: Any] } ?? [:]
+    }
+
+    func testModelRoutes() {
+        XCTAssertEqual(json(response(desk.handle(HTTPRequest(method: "GET", path: "/api/version"))))["version"] as? String, OllamaInfo.version)
+        let tags = json(response(desk.handle(HTTPRequest(method: "GET", path: "/api/tags", headers: auth))))
+        let model = (tags["models"] as? [[String: Any]])?.first
+        XCTAssertEqual(model?["name"] as? String, "Qwen4-35B-A3B-NVFP4")
+        XCTAssertEqual((model?["details"] as? [String: Any])?["quantization_level"] as? String, "NVFP4")
+        let show = json(response(desk.handle(HTTPRequest(method: "POST", path: "/api/show", headers: auth, body: body(["model": "x"])))))
+        XCTAssertEqual((show["model_info"] as? [String: Any])?["qwen4.context_length"] as? Int, 8192)
+        XCTAssertEqual(show["capabilities"] as? [String], ["completion"])
+        let ps = json(response(desk.handle(HTTPRequest(method: "GET", path: "/api/ps", headers: auth))))
+        XCTAssertEqual((ps["models"] as? [[String: Any]])?.count, 1)
+        var loading = desk
+        loading.ready = false
+        XCTAssertEqual((json(response(loading.handle(HTTPRequest(method: "GET", path: "/api/ps", headers: auth))))["models"] as? [Any])?.count, 0)
+    }
+
+    func testChatRoutesAndRefusals() {
+        guard case .chat(_, let api) = desk.handle(HTTPRequest(method: "POST", path: "/api/chat", headers: auth)) else { return XCTFail() }
+        XCTAssertEqual(api, .ollamaChat)
+        guard case .chat(_, let generate) = desk.handle(HTTPRequest(method: "POST", path: "/api/generate", headers: auth)) else { return XCTFail() }
+        XCTAssertEqual(generate, .ollamaGenerate)
+
+        let noKey = response(desk.handle(HTTPRequest(method: "POST", path: "/api/chat")))
+        XCTAssertEqual(noKey?.status, 401)
+        XCTAssertNotNil(json(noKey)["error"] as? String, "Ollama's shape under /api/")
+        for (method, path) in [("POST", "/api/pull"), ("POST", "/api/embed"), ("DELETE", "/api/delete"), ("POST", "/api/blobs/sha256:abc")] {
+            let r = response(desk.handle(HTTPRequest(method: method, path: path, headers: auth)))
+            XCTAssertEqual(r?.status, 501, path)
+            XCTAssertNotNil(json(r)["error"] as? String, path)
+        }
+        XCTAssertEqual(response(desk.handle(HTTPRequest(method: "GET", path: "/api/chat", headers: auth)))?.status, 405)
+    }
+
+    func testHead() {
+        let head = response(desk.handle(HTTPRequest(method: "HEAD", path: "/")))
+        XCTAssertEqual(head?.status, 200)
+        let text = String(decoding: head?.serialized() ?? Data(), as: UTF8.self)
+        XCTAssertTrue(text.hasSuffix("\r\n\r\n"), "no body")
+        XCTAssertFalse(text.contains("Content-Length: 0\r\n"), "the length of the body a GET would get")
+        XCTAssertEqual(response(desk.handle(HTTPRequest(method: "HEAD", path: "/api/chat", headers: auth)))?.status, 405)
     }
 }
